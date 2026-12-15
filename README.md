@@ -62,3 +62,11 @@ Output:
     active,id,user.age,user.name
     ,1,30,Ada
     true,2,,"Bob, Jr."
+
+## make.fun
+
+Entry for [Fastest Nested JSON Flattener to Dotted CSV](https://make.fun/bounty/u-bryanphan-fastest-nested-json-flattener-to-dotted-edb791ce) on make.fun.
+
+![make.fun](https://make.fun/badge/u-bryanphan-fastest-nested-json-flattener-to-dotted-edb791ce.svg)
+![rank](https://make.fun/badge/u-bryanphan-fastest-nested-json-flattener-to-dotted-edb791ce/check134/makefun-json-csv/rank.svg)
+![reward](https://make.fun/badge/u-bryanphan-fastest-nested-json-flattener-to-dotted-edb791ce/check134/makefun-json-csv/reward.svg)
