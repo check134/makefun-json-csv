@@ -228,15 +228,19 @@ function buildCsv(root) {
   }
   lines[0] = header;
 
+  const cells = new Array(n);
   for (let r = 0; r < rowCount; r++) {
     const pairs = rowPairs[r];
     if (n === 0) { lines[r + 1] = ''; continue; }
-    // Sparse array: unset slots join as empty strings.
-    const cells = new Array(n);
-    for (let p = 0; p < pairs.length; p += 2) {
+    // Sparse array: unset slots join as empty strings. One buffer is reused
+    // across rows and cleared afterwards, so no per-row allocation.
+    const pairCount = pairs.length;
+    let p = 0;
+    for (; p < pairCount; p += 2) {
       cells[perm[pairs[p]]] = escapeField(pairs[p + 1]);
     }
     lines[r + 1] = cells.join(',');
+    for (p = 0; p < pairCount; p += 2) cells[perm[pairs[p]]] = undefined;
   }
 
   return lines.join('\n') + '\n';
