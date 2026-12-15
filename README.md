@@ -1,50 +1,64 @@
-# Nested JSON Flattener to Dotted CSV
+# JSON array -> deterministic CSV
 
-Pure Node.js (`main.mjs`, no dependencies) solution for the make.fun bounty
-"Fastest Nested JSON Flattener to Dotted CSV".
+`main.ts` flattens a JSON array of objects into a deterministic RFC 4180 CSV
+table. Node 22, standard library only, no dependencies, no network.
 
-## Behavior
+## Run
 
-- Reads a JSON array of objects.
-- Flattens nested plain objects with dotted keys (e.g. `a.b.c`).
-- Keeps arrays as compact JSON strings.
-- Emits `null` and missing fields as empty strings.
-- Sorts all unique column names lexicographically for the header row.
-- Preserves input row order.
-- Quotes fields containing commas, quotes, or newlines (RFC 4180).
+    node main.ts                        # scoring mode: /input/<id>.in -> /output/<id>.out
+    node main.ts input.json output.csv  # explicit file in, file out
+    node main.ts input.json             # file in, stdout out
+    cat input.json | node main.ts       # stdin -> stdout
 
-## Usage
+Mode selection: explicit arguments win; otherwise, if `/input` exists the whole
+directory is converted (`<id>.in` -> `/output/<id>.out`); otherwise stdin is
+read and the CSV is written to stdout.
 
-```sh
-# File mode
-node main.mjs input.json output.csv
+## Transformation
 
-# Batch mode: with no arguments, if /input/<id>.in files exist,
-# each is converted to /output/<id>.out
+| input value | output field |
+| --- | --- |
+| nested object | flattened with dotted keys: `{"a":{"b":{"c":1}}}` -> `a.b.c` |
+| array | compact JSON string: `[1,{"x":2}]` -> `[1,{"x":2}]` |
+| `null`, missing key, `undefined` | empty string |
+| string | verbatim |
+| number | JSON number text (`30` -> `30`, `1.5` -> `1.5`) |
+| boolean | `true` / `false` |
 
-# Pipe mode: otherwise reads stdin and writes stdout
-cat input.json | node main.mjs > output.csv
-```
+- Header: every unique column name across all rows, sorted lexicographically
+  (UTF-16 code-unit order, i.e. `a.b` sorts after `a` but before `ab`).
+- Row order is preserved exactly as in the input array.
+- A field is quoted (RFC 4180) when it contains a comma, a double quote, CR or
+  LF; inner quotes are doubled. Header cells follow the same rule. Output ends
+  with a trailing newline.
+- Duplicate names produced by collisions (`{"a":{"b":1},"a.b":2}`) resolve to
+  the value seen last in document order.
+- Empty objects (`{}`) contribute no columns.
+- A row that is not an object (`null`, a scalar, an array) is emitted under the
+  empty-string column instead of being silently dropped.
+- An empty input array (or empty/whitespace-only input) produces empty output.
+
+## Implementation notes
+
+- `JSON.parse` for the fast path; flattening uses an explicit frame stack, so
+  nesting depth is bounded by memory, not by the call stack (verified at 200,000
+  levels).
+- Arrays are encoded with native `JSON.stringify` and fall back to an iterative
+  encoder if the native one overflows the stack on deeply nested arrays.
+- `fs` is obtained via `process.getBuiltinModule('node:fs')`, so the same file
+  runs whether Node loads it as CommonJS or ESM. The source uses no TypeScript
+  syntax, so type stripping is a no-op.
+- Columns are indexed once into a `Map`; each row is written into a sparse
+  array and joined natively, with one `writeFileSync` per output file.
 
 ## Example
 
 Input:
 
-```json
-[{"id":1,"user":{"name":"Ada","age":30}},{"id":2,"user":{"name":"Bob, Jr."},"active":true}]
-```
+    [{"id":1,"user":{"name":"Ada","age":30}},{"id":2,"user":{"name":"Bob, Jr."},"active":true}]
 
 Output:
 
-```csv
-active,id,user.age,user.name
-,1,30,Ada
-true,2,,"Bob, Jr."
-```
-
-## Implementation notes
-
-Single pass over the parsed data: columns receive temporary indices as first
-seen, rows are sparse arrays of pre-escaped cell strings, and columns are
-sorted once at the end. Very deep nesting switches to an iterative traversal
-to avoid call-stack overflow.
+    active,id,user.age,user.name
+    ,1,30,Ada
+    true,2,,"Bob, Jr."
