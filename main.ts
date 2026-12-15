@@ -144,7 +144,8 @@ function isPlainObject(v) {
 function buildCsv(root) {
   const rows = Array.isArray(root) ? root : [root];
   const rowCount = rows.length;
-  if (rowCount === 0) return '';
+  // Empty input still emits the header line (empty) plus its terminator.
+  if (rowCount === 0) return '\n';
 
   const nameId = new Map();      // column name -> id
   const names = [];              // id -> column name
