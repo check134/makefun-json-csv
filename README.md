@@ -14,7 +14,6 @@ one-line shim importing `main.mjs`, so the entry code skips type-stripping.
                                         # (falling back to /input -> /output)
     node main.ts input.json output.csv  # explicit file in, file out
     node main.ts input.json             # file in, stdout out
-    cat input.json | node main.ts       # stdin -> stdout
 
 ## Transformation
 
@@ -37,16 +36,26 @@ one-line shim importing `main.mjs`, so the entry code skips type-stripping.
 
 ## Implementation notes
 
-- Native `JSON.parse`; columns live in a trie keyed by single path segments,
-  so a previously seen leaf costs one dictionary hit per segment instead of
-  concatenating and hashing the full dotted name (built once per column).
+- Each run is a fresh one-shot process, so the entry sets V8's `--no-opt`
+  flag (via `node:v8`): the optimizing compiler's compile time costs more
+  CPU than its code saves on a single pass; the baseline compiler still runs.
+- The whole pipeline runs on a latin1 byte-string (one char per input byte),
+  so raw UTF-8 inside strings passes through byte-for-byte and no UTF-8
+  transcoding is paid on input or output. The one hazard, a `\uXXXX` escape
+  decoding past ASCII, is rewritten before parsing into the UTF-8 bytes of
+  the character it names (a match preceded by an odd number of backslashes
+  is literal text, not an escape, and is left alone). Header sorting still
+  uses decoded names, so it follows UTF-16 code-unit order.
+- Native `JSON.parse`; columns live in a trie keyed by single path segments
+  (each node carries its full dotted name, built once), so a previously seen
+  leaf costs one dictionary hit per segment instead of concatenating and
+  hashing the full dotted name.
 - Cells are stored pre-escaped in two flat arrays; numbers stay numeric and
-  are converted by the output join. Sparse rows are emitted as comma runs
-  between filled cells; dense rows go through a cells-array join.
-- When the input contains no `\uXXXX` escape decoding to non-ASCII, the
-  pipeline runs on a latin1 byte-string (raw UTF-8 passes through
-  byte-for-byte; header sorting still uses decoded names), which avoids
-  UTF-8 transcoding on read and write. Otherwise it falls back to UTF-8.
+  are converted by the output join. An array cell whose JSON holds quotes is
+  stored as its split-on-quote parts, so CSV quote-doubling happens in the
+  final join instead of a replace pass copying the whole cell first. Sparse
+  rows are emitted as comma-run slices between filled cells; dense rows go
+  through a cells-array join.
 
 ## Example
 

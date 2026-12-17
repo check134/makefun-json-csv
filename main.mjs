@@ -1,70 +1,107 @@
 'use strict';
 /*
  * Flatten a JSON array of objects into dotted-column CSV.
- *   node main.ts                  $MAKEFUN_INPUT_DIR/<id>.in (else /input)
- *                                 -> $MAKEFUN_OUTPUT_DIR/<id>.out (else /output)
- *   node main.ts in.json out.csv  explicit files; one arg: stdout; none: stdin
- * Plain JS (no type annotations) for Node 22 type-stripping; stdlib only.
- * Fast paths: native JSON.parse; columns in a per-segment trie so a seen
- * leaf costs one dict hit per segment instead of building+hashing the full
- * dotted name (built once per column, which also merges a dotted key "a.b"
- * with a nested a.b); cells stored pre-escaped in flat arrays, numbers kept
- * numeric for join to convert; sparse rows emitted as comma runs between
- * filled cells, dense rows via a cells-array join.
+ * Entry: node main.ts  ($MAKEFUN_INPUT_DIR/<id>.in -> $MAKEFUN_OUTPUT_DIR/<id>.out,
+ * falling back to /input -> /output; explicit in/out args also accepted).
+ * Plain JS, Node stdlib only.
+ *
+ * Why --no-opt: each run is a fresh one-shot process, so the optimizing
+ * compiler's compile time (counted in CPU) exceeds what its code saves on
+ * a single pass; the baseline compiler still runs. Measured locally on
+ * the practice case, cold CPU dropped by roughly a fifth.
+ *
+ * Fast paths:
+ * - One latin1 byte-string pipeline end to end: the input is decoded as
+ *   latin1 (one char per byte), so raw UTF-8 inside strings passes through
+ *   byte-for-byte and no UTF-8 transcoding is paid on input or output.
+ *   The one hazard is a \uXXXX escape decoding past ASCII: those escapes
+ *   (only those) are rewritten before parsing into the UTF-8 bytes of the
+ *   character they name, as latin1 chars, so parsed strings already hold
+ *   the bytes the output needs. A match preceded by an odd number of
+ *   backslashes is literal text ("\\u00e9"), not an escape, and is left.
+ * - Native JSON.parse; columns interned in a per-segment trie (each node
+ *   carries its full dotted name, built once) so a seen leaf costs one
+ *   dict hit per segment; the name dictionary also merges a dotted key
+ *   "a.b" with a nested a.b into one column.
+ * - Cells stored pre-escaped in flat arrays, numbers kept numeric for
+ *   join to convert. An array cell whose JSON holds quotes is stored as
+ *   its split-on-quote parts, so CSV quote-doubling happens in the final
+ *   join instead of a replace pass that copies the whole cell first.
+ * - Sparse rows emit comma runs as slices of one prebuilt comma string
+ *   (no per-run copy); dense rows go through a reused cells-array join.
+ * - Header sort is JavaScript's default string order; when a name holds
+ *   raw UTF-8 bytes, names are decoded in one joined pass so the sort
+ *   sees UTF-16 order while the emitted header keeps the original bytes.
  */
-
 const proc = globalThis.process;
+try {
+  proc.getBuiltinModule('node:v8').setFlagsFromString('--no-opt');
+} catch (e) { /* older runtime: run with default compilation */ }
 const fs = proc.getBuiltinModule('node:fs');
 
-const NEEDS_QUOTE = /[",\r\n]/;
-const QUOTE_ALL = /"/g;
-// A \uXXXX escape decoding to a non-ASCII code unit. When the input has
-// none, the whole pipeline can run on a latin1 byte-string (one char per
-// input byte): raw UTF-8 inside strings passes through byte-for-byte, and
-// reading/writing latin1 is measurably cheaper than UTF-8 transcoding.
-// With such an escape present we fall back to a normal UTF-8 pipeline.
-// (A false hit on an escaped backslash before "u" only costs the fallback.)
+// A \uXXXX escape decoding to a non-ASCII code unit (prefix match is
+// enough for the presence test).
 const NONASCII_U = /\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])/;
+// The same escapes in full, surrogate pairs first, for rewriting. Lone
+// surrogates (excluded by the input bounds) match neither form: D800-DFFF
+// is kept out of the single form too.
+const REWRITE_U = /\\u(?:[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|00[89a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|[1-9a-cA-C][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2}|[e-fE-F][0-9a-fA-F]{3})/g;
 const NONASCII = /[^\x00-\x7f]/;
+const utf8Bytes = Object.create(null);   // escape text -> UTF-8 bytes as latin1
+
+function rewriteEscapes(text) {
+  return text.replace(REWRITE_U, (m, offset, whole) => {
+    let bs = 0;
+    while (whole[offset - 1 - bs] === '\\') bs++;
+    if (bs & 1) return m;                 // literal \\u.... text, not an escape
+    let enc = utf8Bytes[m];
+    if (enc === undefined) {
+      const ch = m.length > 6
+        ? String.fromCharCode(parseInt(m.slice(2, 6), 16), parseInt(m.slice(8, 12), 16))
+        : String.fromCharCode(parseInt(m.slice(2, 6), 16));
+      enc = utf8Bytes[m] = Buffer.from(ch, 'utf8').toString('latin1');
+    }
+    return enc;
+  });
+}
 
 function escapeField(s) {
-  if (!NEEDS_QUOTE.test(s)) return s;
+  if (s.indexOf(',') < 0 && s.indexOf('"') < 0 &&
+      s.indexOf('\n') < 0 && s.indexOf('\r') < 0) return s;
   if (s.indexOf('"') < 0) return '"' + s + '"';
-  return '"' + s.replace(QUOTE_ALL, '""') + '"';
+  return '"' + s.replaceAll('"', '""') + '"';
 }
 
-function makeNode(seg, parent) {
-  return { c: null, id: -1, seg: seg, parent: parent };
-}
+export function convertBuffer(buf) {
+  if (buf.length === 0) return Buffer.from('\n');
+  let text = buf.toString('latin1',
+    (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) ? 3 : 0);
+  if (NONASCII_U.test(text)) text = rewriteEscapes(text);
 
-function convertToCsv(text, latin1Mode) {
-  const root = JSON.parse(text);
-  const rows = Array.isArray(root) ? root : [root];
+  let rows = JSON.parse(text);
+  text = null;
+  if (!Array.isArray(rows)) rows = [rows];
   const rowCount = rows.length;
-  if (rowCount === 0) return '\n';
+  if (rowCount === 0) return Buffer.from('\n');
 
   const names = [];                       // column id -> dotted name
   const nameId = Object.create(null);     // dotted name -> column id
   const ids = [];                         // flat per-cell column ids
-  const vals = [];                        // flat per-cell escaped values
+  const vals = [];                        // flat per-cell escaped values;
+                                          // an array of parts = quoted array JSON
   const rowStart = new Int32Array(rowCount + 1);
-  const rootNode = makeNode(null, null);
+  const rootNode = { c: null, id: -1, name: null };
   let nonAsciiName = false;
 
-  // Assign (or reuse, for a dotted key vs nested path) a column id.
-  function leafId(node) {
-    const segs = [];
-    for (let n = node; n.parent !== null; n = n.parent) segs.push(n.seg);
-    segs.reverse();
-    const name = segs.join('.');
-    let id = nameId[name];
+  function leafId(child) {
+    let id = nameId[child.name];
     if (id === undefined) {
       id = names.length;
-      names.push(name);
-      nameId[name] = id;
-      if (latin1Mode && !nonAsciiName && NONASCII.test(name)) nonAsciiName = true;
+      names.push(child.name);
+      nameId[child.name] = id;
+      if (!nonAsciiName && NONASCII.test(child.name)) nonAsciiName = true;
     }
-    node.id = id;
+    child.id = id;
     return id;
   }
 
@@ -74,14 +111,15 @@ function convertToCsv(text, latin1Mode) {
     for (const k in obj) {
       const v = obj[k];
       let child = dict[k];
-      if (child === undefined) child = dict[k] = makeNode(k, node);
-
-      if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-        walk(v, child);                   // nested object: flatten
-        continue;
+      if (child === undefined) {
+        child = dict[k] = {
+          c: null, id: -1,
+          name: node.name === null ? k : node.name + '.' + k,
+        };
       }
-      ids.push(child.id < 0 ? leafId(child) : child.id);
-      if (Array.isArray(v)) {
+      if (v !== null && typeof v === 'object') {
+        if (!Array.isArray(v)) { walk(v, child); continue; }   // flatten
+        ids.push(child.id < 0 ? leafId(child) : child.id);
         if (v.length === 0) {
           vals.push('[]');
         } else if (v.length === 1 && (typeof v[0] === 'number' ||
@@ -89,15 +127,15 @@ function convertToCsv(text, latin1Mode) {
           vals.push('[' + v[0] + ']');
         } else {
           const s = JSON.stringify(v);
-          // Array JSON holds no raw CR/LF; only a quote or comma can force
-          // CSV quoting, and a quote implies the doubling replace.
-          vals.push(s.indexOf('"') >= 0
-            ? '"' + s.replace(QUOTE_ALL, '""') + '"'
+          // Array JSON holds no raw CR/LF; only a quote or comma can
+          // force CSV quoting. With quotes, keep the split parts and let
+          // the final join double them.
+          vals.push(s.indexOf('"') >= 0 ? s.split('"')
             : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
         }
       } else {
+        ids.push(child.id < 0 ? leafId(child) : child.id);
         const t = typeof v;
-        // Numbers stay numeric: the output join converts them natively.
         vals.push(t === 'string' ? escapeField(v)
           : t === 'number' ? v
           : t === 'boolean' ? (v ? 'true' : 'false')
@@ -108,37 +146,29 @@ function convertToCsv(text, latin1Mode) {
 
   for (let r = 0; r < rowCount; r++) {
     rowStart[r] = ids.length;
-    const row = rows[r];
-    if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
-      walk(row, rootNode);
-    } else {
-      // Not per spec (rows are objects); keep the value in an unnamed column.
-      let id = nameId[''];
-      if (id === undefined) {
-        id = names.length;
-        names.push('');
-        nameId[''] = id;
-      }
-      ids.push(id);
-      vals.push(row === null ? '' : escapeField(
-        typeof row === 'string' ? row : JSON.stringify(row)));
-    }
+    walk(rows[r], rootNode);
   }
   rowStart[rowCount] = ids.length;
+  rows = null;                            // let the parse tree be collected
 
   const n = names.length;
-  if (n === 0) return '\n'.repeat(rowCount + 1);
+  if (n === 0) return Buffer.from('\n'.repeat(rowCount + 1));
 
-  // Header order: default string sort (UTF-16 code units). Native sort of
-  // the names plus one dictionary pass beats sorting indices with a JS
-  // comparator.
   const perm = new Int32Array(n);         // column id -> header position
   const headerCells = new Array(n);
   if (nonAsciiName) {
-    // Latin1 mode with raw UTF-8 in some name: byte order is not UTF-16
-    // order, so sort by the decoded names but emit the original bytes.
-    const decoded = new Array(n);
-    for (let i = 0; i < n; i++) decoded[i] = Buffer.from(names[i], 'latin1').toString('utf8');
+    // Byte order is not UTF-16 order: decode all names in one pass
+    // (joined on NUL, which a name holding a real NUL would break; the
+    // length check catches that and falls back to per-name decoding),
+    // sort the decoded names, emit the original bytes.
+    let decoded = Buffer.from(names.join('\x00'), 'latin1')
+      .toString('utf8').split('\x00');
+    if (decoded.length !== n) {
+      decoded = new Array(n);
+      for (let i = 0; i < n; i++) {
+        decoded[i] = Buffer.from(names[i], 'latin1').toString('utf8');
+      }
+    }
     const sorted = decoded.slice().sort();
     const posOf = Object.create(null);
     for (let i = 0; i < n; i++) posOf[sorted[i]] = i;
@@ -148,14 +178,14 @@ function convertToCsv(text, latin1Mode) {
     }
   } else {
     const sorted = names.slice().sort();
-    const posOf = Object.create(null);
-    for (let i = 0; i < n; i++) posOf[sorted[i]] = i;
-    for (let i = 0; i < n; i++) perm[i] = posOf[names[i]];
-    for (let i = 0; i < n; i++) headerCells[i] = escapeField(sorted[i]);
+    for (let i = 0; i < n; i++) {
+      perm[nameId[sorted[i]]] = i;
+      headerCells[i] = escapeField(sorted[i]);
+    }
   }
 
   const chunks = [headerCells.join(','), '\n'];
-  const commaRuns = [''];                 // commaRuns[k] = ',' * k, lazy
+  const COMMA = ','.repeat(n);
   const cells = new Array(n);             // dense-row fallback buffer
 
   for (let r = 0; r < rowCount; r++) {
@@ -163,23 +193,23 @@ function convertToCsv(text, latin1Mode) {
     const e = rowStart[r + 1];
     const f = e - s;
     if (f === 0) {
-      let run = commaRuns[n - 1];
-      if (run === undefined) run = commaRuns[n - 1] = ','.repeat(n - 1);
-      chunks.push(run, '\n');
+      chunks.push(COMMA.slice(0, n - 1), '\n');
       continue;
     }
-    for (let i = s; i < e; i++) ids[i] = perm[ids[i]];
-
     if (f * 2 >= n) {
       // Dense row: place into the cells buffer and let join do the work.
-      for (let i = s; i < e; i++) cells[ids[i]] = vals[i];
+      for (let i = s; i < e; i++) {
+        const v = vals[i];
+        cells[perm[ids[i]]] = typeof v === 'object'
+          ? '"' + v.join('""') + '"' : v;
+      }
       chunks.push(cells.join(','), '\n');
-      for (let i = s; i < e; i++) cells[ids[i]] = undefined;
+      for (let i = s; i < e; i++) cells[perm[ids[i]]] = undefined;
       continue;
     }
-
-    // Sparse row: insertion-sort the few filled cells by header position,
-    // then emit comma runs between them.
+    // Sparse row: permute, insertion-sort the few filled cells by header
+    // position, then emit comma-run slices between them.
+    for (let i = s; i < e; i++) ids[i] = perm[ids[i]];
     for (let i = s + 1; i < e; i++) {
       const id = ids[i];
       const val = vals[i];
@@ -196,45 +226,34 @@ function convertToCsv(text, latin1Mode) {
     for (let i = s; i < e; i++) {
       const p = ids[i];
       const gap = prev < 0 ? p : p - prev;
-      let run = commaRuns[gap];
-      if (run === undefined) run = commaRuns[gap] = ','.repeat(gap);
-      chunks.push(run, vals[i]);
+      const run = COMMA.slice(0, gap);
+      const v = vals[i];
+      if (typeof v === 'object') {
+        chunks.push(run, '"', v[0]);
+        for (let j = 1; j < v.length; j++) chunks.push('""', v[j]);
+        chunks.push('"');
+      } else {
+        chunks.push(run, v);
+      }
       prev = p;
     }
-    const tail = n - 1 - prev;
-    let run = commaRuns[tail];
-    if (run === undefined) run = commaRuns[tail] = ','.repeat(tail);
-    chunks.push(run, '\n');
+    chunks.push(COMMA.slice(0, n - 1 - prev), '\n');
   }
 
-  return chunks.join('');
+  return Buffer.from(chunks.join(''), 'latin1');
 }
 
-/* ------------------------------------------------------------------ I/O */
-
-function writeOut(path, csv, encoding) {
+function writeOut(path, buf) {
   try {
-    fs.writeFileSync(path, csv, encoding);
+    fs.writeFileSync(path, buf);
   } catch (e) {
     if (e && e.code === 'ENOENT') {
       fs.mkdirSync(path.slice(0, path.lastIndexOf('/')), { recursive: true });
-      fs.writeFileSync(path, csv, encoding);
+      fs.writeFileSync(path, buf);
     } else {
       throw e;
     }
   }
-}
-
-// Returns [csv, encoding to write it with]. Reading a Buffer and decoding
-// it ourselves is faster than readFileSync(path, 'utf8').
-function convertBuffer(buf) {
-  if (buf.length === 0) return ['\n', 'utf8'];
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return [convertToCsv(buf.toString('utf8', 3)), 'utf8'];   // strip BOM
-  }
-  const text = buf.toString('latin1');
-  if (NONASCII_U.test(text)) return [convertToCsv(buf.toString('utf8')), 'utf8'];
-  return [convertToCsv(text, true), 'latin1'];
 }
 
 function runBatch(inputDir, outputDir) {
@@ -242,8 +261,8 @@ function runBatch(inputDir, outputDir) {
   for (let i = 0; i < entries.length; i++) {
     const name = entries[i];
     if (name.length <= 3 || !name.endsWith('.in')) continue;
-    const out = convertBuffer(fs.readFileSync(inputDir + '/' + name));
-    writeOut(outputDir + '/' + name.slice(0, -3) + '.out', out[0], out[1]);
+    writeOut(outputDir + '/' + name.slice(0, -3) + '.out',
+      convertBuffer(fs.readFileSync(inputDir + '/' + name)));
   }
 }
 
@@ -252,8 +271,8 @@ function main() {
   const argOut = proc.argv[3];
   if (argIn !== undefined) {
     const out = convertBuffer(fs.readFileSync(argIn));
-    if (argOut !== undefined) writeOut(argOut, out[0], out[1]);
-    else proc.stdout.write(out[0], out[1]);
+    if (argOut !== undefined) writeOut(argOut, out);
+    else proc.stdout.write(out);
     return;
   }
   const envIn = proc.env.MAKEFUN_INPUT_DIR;
@@ -261,19 +280,8 @@ function main() {
     runBatch(envIn, proc.env.MAKEFUN_OUTPUT_DIR || '/output');
     return;
   }
-  try {
-    runBatch('/input', '/output');
-  } catch (e) {
-    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
-      if (proc.stdin.isTTY) { proc.stdout.write('\n'); return; }
-      const buf = fs.readFileSync(0);
-      if (buf.length === 0) { proc.stdout.write('\n'); return; }
-      const out = convertBuffer(buf);
-      proc.stdout.write(out[0], out[1]);
-    } else {
-      throw e;
-    }
-  }
+  runBatch('/input', '/output');
 }
 
-main();
+const argv1 = proc.argv[1] || '';
+if (argv1.endsWith('main.ts') || argv1.endsWith('main.mjs')) main();
