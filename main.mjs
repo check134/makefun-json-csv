@@ -1,137 +1,279 @@
-import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
+'use strict';
+/*
+ * Flatten a JSON array of objects into dotted-column CSV.
+ *   node main.ts                  $MAKEFUN_INPUT_DIR/<id>.in (else /input)
+ *                                 -> $MAKEFUN_OUTPUT_DIR/<id>.out (else /output)
+ *   node main.ts in.json out.csv  explicit files; one arg: stdout; none: stdin
+ * Plain JS (no type annotations) for Node 22 type-stripping; stdlib only.
+ * Fast paths: native JSON.parse; columns in a per-segment trie so a seen
+ * leaf costs one dict hit per segment instead of building+hashing the full
+ * dotted name (built once per column, which also merges a dotted key "a.b"
+ * with a nested a.b); cells stored pre-escaped in flat arrays, numbers kept
+ * numeric for join to convert; sparse rows emitted as comma runs between
+ * filled cells, dense rows via a cells-array join.
+ */
 
-// Pure Node nested-JSON flattener -> deterministic dotted-column CSV.
-// Single pass: columns get temporary indices as first seen, rows are sparse
-// arrays of already-escaped cell strings; columns are sorted once at the end.
+const proc = globalThis.process;
+const fs = proc.getBuiltinModule('node:fs');
 
 const NEEDS_QUOTE = /[",\r\n]/;
+const QUOTE_ALL = /"/g;
+// A \uXXXX escape decoding to a non-ASCII code unit. When the input has
+// none, the whole pipeline can run on a latin1 byte-string (one char per
+// input byte): raw UTF-8 inside strings passes through byte-for-byte, and
+// reading/writing latin1 is measurably cheaper than UTF-8 transcoding.
+// With such an escape present we fall back to a normal UTF-8 pipeline.
+// (A false hit on an escaped backslash before "u" only costs the fallback.)
+const NONASCII_U = /\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])/;
+const NONASCII = /[^\x00-\x7f]/;
 
-function escapeCell(s) {
+function escapeField(s) {
   if (!NEEDS_QUOTE.test(s)) return s;
-  return '"' + (s.indexOf('"') === -1 ? s : s.replaceAll('"', '""')) + '"';
+  if (s.indexOf('"') < 0) return '"' + s + '"';
+  return '"' + s.replace(QUOTE_ALL, '""') + '"';
 }
 
-function convert(text) {
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // strip BOM
-  if (text.trim() === '') return '';
-  let data = JSON.parse(text);
-  if (!Array.isArray(data)) data = [data];
-  if (data.length === 0) return '';
+function makeNode(seg, parent) {
+  return { c: null, id: -1, seg: seg, parent: parent };
+}
 
-  const colIndex = new Map();
-  const colNames = [];
-  const rows = new Array(data.length);
+function convertToCsv(text, latin1Mode) {
+  const root = JSON.parse(text);
+  const rows = Array.isArray(root) ? root : [root];
+  const rowCount = rows.length;
+  if (rowCount === 0) return '\n';
 
-  function setCell(row, key, value) {
-    let idx = colIndex.get(key);
-    if (idx === undefined) {
-      idx = colNames.length;
-      colIndex.set(key, idx);
-      colNames.push(key);
+  const names = [];                       // column id -> dotted name
+  const nameId = Object.create(null);     // dotted name -> column id
+  const ids = [];                         // flat per-cell column ids
+  const vals = [];                        // flat per-cell escaped values
+  const rowStart = new Int32Array(rowCount + 1);
+  const rootNode = makeNode(null, null);
+  let nonAsciiName = false;
+
+  // Assign (or reuse, for a dotted key vs nested path) a column id.
+  function leafId(node) {
+    const segs = [];
+    for (let n = node; n.parent !== null; n = n.parent) segs.push(n.seg);
+    segs.reverse();
+    const name = segs.join('.');
+    let id = nameId[name];
+    if (id === undefined) {
+      id = names.length;
+      names.push(name);
+      nameId[name] = id;
+      if (latin1Mode && !nonAsciiName && NONASCII.test(name)) nonAsciiName = true;
     }
-    row[idx] = value;
+    node.id = id;
+    return id;
   }
 
-  // Iterative fallback for very deep nesting (avoids call-stack overflow).
-  function flattenDeep(root, rootPrefix, row) {
-    const stack = [[root, rootPrefix]];
-    while (stack.length !== 0) {
-      const [obj, prefix] = stack.pop();
-      const keys = Object.keys(obj);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        const key = prefix === '' ? k : prefix + '.' + k;
-        const v = obj[k];
-        if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-          stack.push([v, key]);
-        } else {
-          setCell(row, key, leaf(v));
-        }
-      }
-    }
-  }
-
-  function leaf(v) {
-    if (v === null) return '';
-    const t = typeof v;
-    if (t === 'string') return escapeCell(v);
-    if (t === 'number' || t === 'boolean') return String(v);
-    return escapeCell(JSON.stringify(v)); // arrays: compact JSON string
-  }
-
-  function flatten(obj, prefix, row, depth) {
-    const keys = Object.keys(obj);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      const key = prefix === '' ? k : prefix + '.' + k;
+  function walk(obj, node) {
+    let dict = node.c;
+    if (dict === null) dict = node.c = Object.create(null);
+    for (const k in obj) {
       const v = obj[k];
+      let child = dict[k];
+      if (child === undefined) child = dict[k] = makeNode(k, node);
+
       if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-        if (depth > 800) flattenDeep(v, key, row);
-        else flatten(v, key, row, depth + 1);
+        walk(v, child);                   // nested object: flatten
+        continue;
+      }
+      ids.push(child.id < 0 ? leafId(child) : child.id);
+      if (Array.isArray(v)) {
+        if (v.length === 0) {
+          vals.push('[]');
+        } else if (v.length === 1 && (typeof v[0] === 'number' ||
+            typeof v[0] === 'boolean' || v[0] === null)) {
+          vals.push('[' + v[0] + ']');
+        } else {
+          const s = JSON.stringify(v);
+          // Array JSON holds no raw CR/LF; only a quote or comma can force
+          // CSV quoting, and a quote implies the doubling replace.
+          vals.push(s.indexOf('"') >= 0
+            ? '"' + s.replace(QUOTE_ALL, '""') + '"'
+            : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
+        }
       } else {
-        setCell(row, key, leaf(v));
+        const t = typeof v;
+        // Numbers stay numeric: the output join converts them natively.
+        vals.push(t === 'string' ? escapeField(v)
+          : t === 'number' ? v
+          : t === 'boolean' ? (v ? 'true' : 'false')
+          : '');                          // null
       }
     }
   }
 
-  for (let r = 0; r < data.length; r++) {
-    const item = data[r];
-    const row = [];
-    if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-      flatten(item, '', row, 0);
-    } else if (item !== null && item !== undefined) {
-      setCell(row, 'value', leaf(item));
-    }
-    rows[r] = row;
-  }
-
-  const nCols = colNames.length;
-  if (nCols === 0) return '';
-
-  // Lexicographic (UTF-16 code unit) column order.
-  const order = new Array(nCols);
-  for (let i = 0; i < nCols; i++) order[i] = i;
-  order.sort((a, b) => (colNames[a] < colNames[b] ? -1 : colNames[a] > colNames[b] ? 1 : 0));
-
-  const lines = new Array(rows.length + 1);
-  const header = new Array(nCols);
-  for (let j = 0; j < nCols; j++) header[j] = escapeCell(colNames[order[j]]);
-  lines[0] = header.join(',');
-
-  const parts = new Array(nCols);
-  for (let r = 0; r < rows.length; r++) {
+  for (let r = 0; r < rowCount; r++) {
+    rowStart[r] = ids.length;
     const row = rows[r];
-    for (let j = 0; j < nCols; j++) {
-      const v = row[order[j]];
-      parts[j] = v === undefined ? '' : v;
+    if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
+      walk(row, rootNode);
+    } else {
+      // Not per spec (rows are objects); keep the value in an unnamed column.
+      let id = nameId[''];
+      if (id === undefined) {
+        id = names.length;
+        names.push('');
+        nameId[''] = id;
+      }
+      ids.push(id);
+      vals.push(row === null ? '' : escapeField(
+        typeof row === 'string' ? row : JSON.stringify(row)));
     }
-    lines[r + 1] = parts.join(',');
   }
-  return lines.join('\n') + '\n';
-}
+  rowStart[rowCount] = ids.length;
 
-const args = process.argv.slice(2);
-if (args.length >= 2) {
-  // Mode 1: node main.mjs input.json output.csv
-  writeFileSync(args[1], convert(readFileSync(args[0], 'utf8')));
-} else if (args.length === 1) {
-  process.stdout.write(convert(readFileSync(args[0], 'utf8')));
-} else {
-  // Mode 2: /input/<id>.in -> /output/<id>.out, when such files exist.
-  let inputs = null;
-  try {
-    inputs = readdirSync('/input').filter((f) => f.endsWith('.in'));
-  } catch {
-    inputs = null;
-  }
-  if (inputs !== null && inputs.length !== 0) {
-    mkdirSync('/output', { recursive: true });
-    for (const f of inputs) {
-      const out = '/output/' + f.slice(0, -3) + '.out';
-      writeFileSync(out, convert(readFileSync('/input/' + f, 'utf8')));
+  const n = names.length;
+  if (n === 0) return '\n'.repeat(rowCount + 1);
+
+  // Header order: default string sort (UTF-16 code units). Native sort of
+  // the names plus one dictionary pass beats sorting indices with a JS
+  // comparator.
+  const perm = new Int32Array(n);         // column id -> header position
+  const headerCells = new Array(n);
+  if (nonAsciiName) {
+    // Latin1 mode with raw UTF-8 in some name: byte order is not UTF-16
+    // order, so sort by the decoded names but emit the original bytes.
+    const decoded = new Array(n);
+    for (let i = 0; i < n; i++) decoded[i] = Buffer.from(names[i], 'latin1').toString('utf8');
+    const sorted = decoded.slice().sort();
+    const posOf = Object.create(null);
+    for (let i = 0; i < n; i++) posOf[sorted[i]] = i;
+    for (let i = 0; i < n; i++) {
+      perm[i] = posOf[decoded[i]];
+      headerCells[perm[i]] = escapeField(names[i]);
     }
   } else {
-    // Mode 3: stdin -> stdout.
-    process.stdout.write(convert(readFileSync(0, 'utf8')));
+    const sorted = names.slice().sort();
+    const posOf = Object.create(null);
+    for (let i = 0; i < n; i++) posOf[sorted[i]] = i;
+    for (let i = 0; i < n; i++) perm[i] = posOf[names[i]];
+    for (let i = 0; i < n; i++) headerCells[i] = escapeField(sorted[i]);
+  }
+
+  const chunks = [headerCells.join(','), '\n'];
+  const commaRuns = [''];                 // commaRuns[k] = ',' * k, lazy
+  const cells = new Array(n);             // dense-row fallback buffer
+
+  for (let r = 0; r < rowCount; r++) {
+    const s = rowStart[r];
+    const e = rowStart[r + 1];
+    const f = e - s;
+    if (f === 0) {
+      let run = commaRuns[n - 1];
+      if (run === undefined) run = commaRuns[n - 1] = ','.repeat(n - 1);
+      chunks.push(run, '\n');
+      continue;
+    }
+    for (let i = s; i < e; i++) ids[i] = perm[ids[i]];
+
+    if (f * 2 >= n) {
+      // Dense row: place into the cells buffer and let join do the work.
+      for (let i = s; i < e; i++) cells[ids[i]] = vals[i];
+      chunks.push(cells.join(','), '\n');
+      for (let i = s; i < e; i++) cells[ids[i]] = undefined;
+      continue;
+    }
+
+    // Sparse row: insertion-sort the few filled cells by header position,
+    // then emit comma runs between them.
+    for (let i = s + 1; i < e; i++) {
+      const id = ids[i];
+      const val = vals[i];
+      let j = i - 1;
+      while (j >= s && ids[j] > id) {
+        ids[j + 1] = ids[j];
+        vals[j + 1] = vals[j];
+        j--;
+      }
+      ids[j + 1] = id;
+      vals[j + 1] = val;
+    }
+    let prev = -1;
+    for (let i = s; i < e; i++) {
+      const p = ids[i];
+      const gap = prev < 0 ? p : p - prev;
+      let run = commaRuns[gap];
+      if (run === undefined) run = commaRuns[gap] = ','.repeat(gap);
+      chunks.push(run, vals[i]);
+      prev = p;
+    }
+    const tail = n - 1 - prev;
+    let run = commaRuns[tail];
+    if (run === undefined) run = commaRuns[tail] = ','.repeat(tail);
+    chunks.push(run, '\n');
+  }
+
+  return chunks.join('');
+}
+
+/* ------------------------------------------------------------------ I/O */
+
+function writeOut(path, csv, encoding) {
+  try {
+    fs.writeFileSync(path, csv, encoding);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      fs.mkdirSync(path.slice(0, path.lastIndexOf('/')), { recursive: true });
+      fs.writeFileSync(path, csv, encoding);
+    } else {
+      throw e;
+    }
   }
 }
+
+// Returns [csv, encoding to write it with]. Reading a Buffer and decoding
+// it ourselves is faster than readFileSync(path, 'utf8').
+function convertBuffer(buf) {
+  if (buf.length === 0) return ['\n', 'utf8'];
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return [convertToCsv(buf.toString('utf8', 3)), 'utf8'];   // strip BOM
+  }
+  const text = buf.toString('latin1');
+  if (NONASCII_U.test(text)) return [convertToCsv(buf.toString('utf8')), 'utf8'];
+  return [convertToCsv(text, true), 'latin1'];
+}
+
+function runBatch(inputDir, outputDir) {
+  const entries = fs.readdirSync(inputDir);
+  for (let i = 0; i < entries.length; i++) {
+    const name = entries[i];
+    if (name.length <= 3 || !name.endsWith('.in')) continue;
+    const out = convertBuffer(fs.readFileSync(inputDir + '/' + name));
+    writeOut(outputDir + '/' + name.slice(0, -3) + '.out', out[0], out[1]);
+  }
+}
+
+function main() {
+  const argIn = proc.argv[2];
+  const argOut = proc.argv[3];
+  if (argIn !== undefined) {
+    const out = convertBuffer(fs.readFileSync(argIn));
+    if (argOut !== undefined) writeOut(argOut, out[0], out[1]);
+    else proc.stdout.write(out[0], out[1]);
+    return;
+  }
+  const envIn = proc.env.MAKEFUN_INPUT_DIR;
+  if (envIn) {
+    runBatch(envIn, proc.env.MAKEFUN_OUTPUT_DIR || '/output');
+    return;
+  }
+  try {
+    runBatch('/input', '/output');
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
+      if (proc.stdin.isTTY) { proc.stdout.write('\n'); return; }
+      const buf = fs.readFileSync(0);
+      if (buf.length === 0) { proc.stdout.write('\n'); return; }
+      const out = convertBuffer(buf);
+      proc.stdout.write(out[0], out[1]);
+    } else {
+      throw e;
+    }
+  }
+}
+
+main();
