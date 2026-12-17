@@ -46,7 +46,7 @@ const NONASCII_U = /\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])/;
 // surrogates (excluded by the input bounds) match neither form: D800-DFFF
 // is kept out of the single form too.
 const REWRITE_U = /\\u(?:[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|00[89a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|[1-9a-cA-C][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2}|[e-fE-F][0-9a-fA-F]{3})/g;
-const NONASCII = /[^\x00-\x7f]/;
+const NONASCII = /[^\x00-\x7f]/; // any non-ASCII char
 const utf8Bytes = Object.create(null);   // escape text -> UTF-8 bytes as latin1
 
 function rewriteEscapes(text) {
@@ -90,7 +90,7 @@ export function convertBuffer(buf) {
   const vals = [];                        // flat per-cell escaped values;
                                           // an array of parts = quoted array JSON
   const rowStart = new Int32Array(rowCount + 1);
-  const rootNode = { c: null, id: -1, name: null };
+  const rootNode = { c: null, id: -1, name: null }; // trie root
   let nonAsciiName = false;
 
   function leafId(child) {
