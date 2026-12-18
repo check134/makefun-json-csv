@@ -39,23 +39,26 @@ one-line shim importing `main.mjs`, so the entry code skips type-stripping.
 - Each run is a fresh one-shot process, so the entry sets V8's `--no-opt`
   flag (via `node:v8`): the optimizing compiler's compile time costs more
   CPU than its code saves on a single pass; the baseline compiler still runs.
+  Output is written synchronously and the process exits immediately after,
+  skipping heap teardown over the parse tree.
 - The whole pipeline runs on a latin1 byte-string (one char per input byte),
   so raw UTF-8 inside strings passes through byte-for-byte and no UTF-8
   transcoding is paid on input or output. The one hazard, a `\uXXXX` escape
   decoding past ASCII, is rewritten before parsing into the UTF-8 bytes of
-  the character it names (a match preceded by an odd number of backslashes
+  the character it names, found by an `indexOf` scan that splices only the
+  few rewritten spots (a match preceded by an odd number of backslashes
   is literal text, not an escape, and is left alone). Header sorting still
   uses decoded names, so it follows UTF-16 code-unit order.
 - Native `JSON.parse`; columns live in a trie keyed by single path segments
   (each node carries its full dotted name, built once), so a previously seen
   leaf costs one dictionary hit per segment instead of concatenating and
   hashing the full dotted name.
-- Cells are stored pre-escaped in two flat arrays; numbers stay numeric and
-  are converted by the output join. An array cell whose JSON holds quotes is
-  stored as its split-on-quote parts, so CSV quote-doubling happens in the
-  final join instead of a replace pass copying the whole cell first. Sparse
-  rows are emitted as comma-run slices between filled cells; dense rows go
-  through a cells-array join.
+- Cells are stored pre-escaped in two flat arrays. An array cell whose
+  JSON holds quotes is stored as its split-on-quote parts, so CSV
+  quote-doubling happens in a join instead of a replace pass copying the
+  whole cell first. Sparse rows are joined per row from comma-run slices
+  between filled cells, so the final join concatenates one string per
+  row; dense rows go through a reused cells-array join.
 
 ## Example
 

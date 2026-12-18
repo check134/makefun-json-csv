@@ -1,4 +1,3 @@
-'use strict';
 /*
  * Flatten a JSON array of objects into dotted-column CSV.
  * Entry: node main.ts  ($MAKEFUN_INPUT_DIR/<id>.in -> $MAKEFUN_OUTPUT_DIR/<id>.out,
@@ -7,8 +6,7 @@
  *
  * Why --no-opt: each run is a fresh one-shot process, so the optimizing
  * compiler's compile time (counted in CPU) exceeds what its code saves on
- * a single pass; the baseline compiler still runs. Measured locally on
- * the practice case, cold CPU dropped by roughly a fifth.
+ * a single pass; the baseline compiler still runs.
  *
  * Fast paths:
  * - One latin1 byte-string pipeline end to end: the input is decoded as
@@ -23,12 +21,15 @@
  *   carries its full dotted name, built once) so a seen leaf costs one
  *   dict hit per segment; the name dictionary also merges a dotted key
  *   "a.b" with a nested a.b into one column.
- * - Cells stored pre-escaped in flat arrays, numbers kept numeric for
- *   join to convert. An array cell whose JSON holds quotes is stored as
- *   its split-on-quote parts, so CSV quote-doubling happens in the final
- *   join instead of a replace pass that copies the whole cell first.
- * - Sparse rows emit comma runs as slices of one prebuilt comma string
- *   (no per-run copy); dense rows go through a reused cells-array join.
+ * - Cells stored pre-escaped in flat arrays. An array cell whose JSON
+ *   holds quotes is stored as its split-on-quote parts, so CSV
+ *   quote-doubling happens in a join instead of a replace pass that
+ *   copies the whole cell first.
+ * - Sparse rows are built as a small parts array (comma-run slices of
+ *   one prebuilt comma string between filled cells) joined per row, so
+ *   the final join only concatenates one string per row; dense rows go
+ *   through a reused cells-array join. Writing cells one by one into a
+ *   pre-filled buffer measured slower cold (per-call write overhead).
  * - Header sort is JavaScript's default string order; when a name holds
  *   raw UTF-8 bytes, names are decoded in one joined pass so the sort
  *   sees UTF-16 order while the emitted header keeps the original bytes.
@@ -39,44 +40,84 @@ try {
 } catch (e) { /* older runtime: run with default compilation */ }
 const fs = proc.getBuiltinModule('node:fs');
 
-// A \uXXXX escape decoding to a non-ASCII code unit (prefix match is
-// enough for the presence test).
-const NONASCII_U = /\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])/;
-// The same escapes in full, surrogate pairs first, for rewriting. Lone
-// surrogates (excluded by the input bounds) match neither form: D800-DFFF
-// is kept out of the single form too.
-const REWRITE_U = /\\u(?:[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|00[89a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F]{2}|[1-9a-cA-C][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2}|[e-fE-F][0-9a-fA-F]{3})/g;
 const NONASCII = /[^\x00-\x7f]/; // any non-ASCII char
-const utf8Bytes = Object.create(null);   // escape text -> UTF-8 bytes as latin1
+const NEED_QUOTE = /[",\r\n]/;   // a field holding one of these is quoted
 
+// UTF-8 bytes of a code point >= 0x80, as latin1 chars.
+function utf8Latin1(cp) {
+  if (cp < 0x800) {
+    return String.fromCharCode(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+  }
+  if (cp < 0x10000) {
+    return String.fromCharCode(0xe0 | (cp >> 12),
+      0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+  }
+  return String.fromCharCode(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63),
+    0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+}
+
+// Rewrite each \uXXXX escape that decodes past ASCII into the UTF-8
+// bytes of its character (surrogate pairs together). Scanning with
+// indexOf and splicing only the few rewritten spots measured faster
+// than a global regex replace over the whole input, most of whose
+// escapes name plain ASCII letters. A \u preceded by an odd number of
+// backslashes is literal text ("\\u00e9"), not an escape, and is left;
+// lone surrogates (excluded by the input bounds) are left too.
 function rewriteEscapes(text) {
-  return text.replace(REWRITE_U, (m, offset, whole) => {
-    let bs = 0;
-    while (whole[offset - 1 - bs] === '\\') bs++;
-    if (bs & 1) return m;                 // literal \\u.... text, not an escape
-    let enc = utf8Bytes[m];
-    if (enc === undefined) {
-      const ch = m.length > 6
-        ? String.fromCharCode(parseInt(m.slice(2, 6), 16), parseInt(m.slice(8, 12), 16))
-        : String.fromCharCode(parseInt(m.slice(2, 6), 16));
-      enc = utf8Bytes[m] = Buffer.from(ch, 'utf8').toString('latin1');
+  let i = text.indexOf('\\u');
+  if (i < 0) return text;
+  let parts = null;
+  let last = 0;
+  while (i >= 0) {
+    // Past ASCII iff the first two hex digits are not both '0', or the
+    // third is '8'..'f' (value >= 0x80).
+    if (text.charCodeAt(i + 2) !== 48 || text.charCodeAt(i + 3) !== 48 ||
+        text.charCodeAt(i + 4) >= 56) {
+      let bs = 0;
+      while (text.charCodeAt(i - 1 - bs) === 92) bs++;
+      if (!(bs & 1)) {
+        let cp = parseInt(text.slice(i + 2, i + 6), 16);
+        let len = 6;
+        if (cp >= 0xd800 && cp <= 0xdbff) {         // high surrogate
+          const lo = text.charCodeAt(i + 6) === 92 &&
+              text.charCodeAt(i + 7) === 117
+            ? parseInt(text.slice(i + 8, i + 12), 16) : -1;
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+            len = 12;
+          } else {
+            i = text.indexOf('\\u', i + 2);
+            continue;
+          }
+        } else if (cp >= 0xdc00 && cp <= 0xdfff) {  // lone low surrogate
+          i = text.indexOf('\\u', i + 2);
+          continue;
+        }
+        if (parts === null) parts = [];
+        parts.push(text.slice(last, i), utf8Latin1(cp));
+        last = i + len;
+        i = text.indexOf('\\u', last);
+        continue;
+      }
     }
-    return enc;
-  });
+    i = text.indexOf('\\u', i + 2);
+  }
+  if (parts === null) return text;
+  parts.push(text.slice(last));
+  return parts.join('');
 }
 
 function escapeField(s) {
-  if (s.indexOf(',') < 0 && s.indexOf('"') < 0 &&
-      s.indexOf('\n') < 0 && s.indexOf('\r') < 0) return s;
+  if (!NEED_QUOTE.test(s)) return s;
   if (s.indexOf('"') < 0) return '"' + s + '"';
-  return '"' + s.replaceAll('"', '""') + '"';
+  return '"' + s.replace(/"/g, '""') + '"';
 }
 
 export function convertBuffer(buf) {
   if (buf.length === 0) return Buffer.from('\n');
   let text = buf.toString('latin1',
     (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) ? 3 : 0);
-  if (NONASCII_U.test(text)) text = rewriteEscapes(text);
+  text = rewriteEscapes(text);
 
   let rows = JSON.parse(text);
   text = null;
@@ -93,18 +134,6 @@ export function convertBuffer(buf) {
   const rootNode = { c: null, id: -1, name: null }; // trie root
   let nonAsciiName = false;
 
-  function leafId(child) {
-    let id = nameId[child.name];
-    if (id === undefined) {
-      id = names.length;
-      names.push(child.name);
-      nameId[child.name] = id;
-      if (!nonAsciiName && NONASCII.test(child.name)) nonAsciiName = true;
-    }
-    child.id = id;
-    return id;
-  }
-
   function walk(obj, node) {
     let dict = node.c;
     if (dict === null) dict = node.c = Object.create(null);
@@ -117,29 +146,43 @@ export function convertBuffer(buf) {
           name: node.name === null ? k : node.name + '.' + k,
         };
       }
-      if (v !== null && typeof v === 'object') {
-        if (!Array.isArray(v)) { walk(v, child); continue; }   // flatten
-        ids.push(child.id < 0 ? leafId(child) : child.id);
-        if (v.length === 0) {
-          vals.push('[]');
-        } else if (v.length === 1 && (typeof v[0] === 'number' ||
-            typeof v[0] === 'boolean' || v[0] === null)) {
-          vals.push('[' + v[0] + ']');
-        } else {
-          const s = JSON.stringify(v);
-          // Array JSON holds no raw CR/LF; only a quote or comma can
-          // force CSV quoting. With quotes, keep the split parts and let
-          // the final join double them.
-          vals.push(s.indexOf('"') >= 0 ? s.split('"')
-            : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
+      const t = typeof v;
+      if (t === 'object' && v !== null && !Array.isArray(v)) {
+        walk(v, child);                   // flatten nested object
+        continue;
+      }
+      let id = child.id;
+      if (id < 0) {
+        id = nameId[child.name];
+        if (id === undefined) {
+          id = names.length;
+          names.push(child.name);
+          nameId[child.name] = id;
+          if (!nonAsciiName && NONASCII.test(child.name)) nonAsciiName = true;
         }
+        child.id = id;
+      }
+      ids.push(id);
+      if (t === 'string') {
+        vals.push(escapeField(v));
+      } else if (t === 'number') {
+        vals.push(v);                     // join converts to JSON form
+      } else if (t === 'boolean') {
+        vals.push(v ? 'true' : 'false');
+      } else if (v === null) {
+        vals.push('');
+      } else if (v.length === 0) {        // array cell
+        vals.push('[]');
+      } else if (v.length === 1 && (typeof v[0] === 'number' ||
+          typeof v[0] === 'boolean' || v[0] === null)) {
+        vals.push('[' + v[0] + ']');
       } else {
-        ids.push(child.id < 0 ? leafId(child) : child.id);
-        const t = typeof v;
-        vals.push(t === 'string' ? escapeField(v)
-          : t === 'number' ? v
-          : t === 'boolean' ? (v ? 'true' : 'false')
-          : '');                          // null
+        const s = JSON.stringify(v);
+        // Array JSON holds no raw CR/LF; only a quote or comma can
+        // force CSV quoting. With quotes, keep the split parts and
+        // let the row join double them.
+        vals.push(s.indexOf('"') >= 0 ? s.split('"')
+          : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
       }
     }
   }
@@ -183,7 +226,6 @@ export function convertBuffer(buf) {
       headerCells[i] = escapeField(sorted[i]);
     }
   }
-
   const chunks = [headerCells.join(','), '\n'];
   const COMMA = ','.repeat(n);
   const cells = new Array(n);             // dense-row fallback buffer
@@ -208,7 +250,8 @@ export function convertBuffer(buf) {
       continue;
     }
     // Sparse row: permute, insertion-sort the few filled cells by header
-    // position, then emit comma-run slices between them.
+    // position, then join comma-run slices and cells for this row only,
+    // so the final join concatenates one string per row.
     for (let i = s; i < e; i++) ids[i] = perm[ids[i]];
     for (let i = s + 1; i < e; i++) {
       const id = ids[i];
@@ -222,22 +265,17 @@ export function convertBuffer(buf) {
       ids[j + 1] = id;
       vals[j + 1] = val;
     }
+    const parts = [];
     let prev = -1;
     for (let i = s; i < e; i++) {
       const p = ids[i];
-      const gap = prev < 0 ? p : p - prev;
-      const run = COMMA.slice(0, gap);
       const v = vals[i];
-      if (typeof v === 'object') {
-        chunks.push(run, '"', v[0]);
-        for (let j = 1; j < v.length; j++) chunks.push('""', v[j]);
-        chunks.push('"');
-      } else {
-        chunks.push(run, v);
-      }
+      parts.push(COMMA.slice(0, prev < 0 ? p : p - prev),
+        typeof v === 'object' ? '"' + v.join('""') + '"' : v);
       prev = p;
     }
-    chunks.push(COMMA.slice(0, n - 1 - prev), '\n');
+    parts.push(COMMA.slice(0, n - 1 - prev), '\n');
+    chunks.push(parts.join(''));
   }
 
   return Buffer.from(chunks.join(''), 'latin1');
@@ -272,7 +310,7 @@ function main() {
   if (argIn !== undefined) {
     const out = convertBuffer(fs.readFileSync(argIn));
     if (argOut !== undefined) writeOut(argOut, out);
-    else proc.stdout.write(out);
+    else fs.writeSync(1, out);
     return;
   }
   const envIn = proc.env.MAKEFUN_INPUT_DIR;
@@ -284,4 +322,10 @@ function main() {
 }
 
 const argv1 = proc.argv[1] || '';
-if (argv1.endsWith('main.ts') || argv1.endsWith('main.mjs')) main();
+if (argv1.endsWith('main.ts') || argv1.endsWith('main.mjs')) {
+  main();
+  // All output is written synchronously above; exit now instead of
+  // paying heap teardown / final GC over the parse tree, which the
+  // CPU clock counts. Measured ~20ms on the practice case.
+  proc.exit(0);
+}
