@@ -108,9 +108,10 @@ function rewriteEscapes(text) {
 }
 
 function escapeField(s) {
-  if (!NEED_QUOTE.test(s)) return s;
-  if (s.indexOf('"') < 0) return '"' + s + '"';
-  return '"' + s.replace(/"/g, '""') + '"';
+  // A quote alone forces quoting, so check it first and only pay the
+  // regex scan for the (common) quote-free fields.
+  if (s.indexOf('"') >= 0) return '"' + s.replace(/"/g, '""') + '"';
+  return NEED_QUOTE.test(s) ? '"' + s + '"' : s;
 }
 
 export function convertBuffer(buf) {
@@ -158,7 +159,7 @@ export function convertBuffer(buf) {
           id = names.length;
           names.push(child.name);
           nameId[child.name] = id;
-          if (!nonAsciiName && NONASCII.test(child.name)) nonAsciiName = true;
+          nonAsciiName ||= NONASCII.test(child.name);
         }
         child.id = id;
       }
@@ -171,18 +172,21 @@ export function convertBuffer(buf) {
         vals.push(v ? 'true' : 'false');
       } else if (v === null) {
         vals.push('');
-      } else if (v.length === 0) {        // array cell
-        vals.push('[]');
-      } else if (v.length === 1 && (typeof v[0] === 'number' ||
-          typeof v[0] === 'boolean' || v[0] === null)) {
-        vals.push('[' + v[0] + ']');
-      } else {
-        const s = JSON.stringify(v);
-        // Array JSON holds no raw CR/LF; only a quote or comma can
-        // force CSV quoting. With quotes, keep the split parts and
-        // let the row join double them.
-        vals.push(s.indexOf('"') >= 0 ? s.split('"')
-          : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
+      } else {                            // array cell
+        const len = v.length;             // read once, branch on it
+        if (len === 0) {
+          vals.push('[]');
+        } else if (len === 1 && (typeof v[0] === 'number' ||
+            typeof v[0] === 'boolean' || v[0] === null)) {
+          vals.push('[' + v[0] + ']');
+        } else {
+          const s = JSON.stringify(v);
+          // Array JSON holds no raw CR/LF; only a quote or comma can
+          // force CSV quoting. With quotes, keep the split parts and
+          // let the row join double them.
+          vals.push(s.indexOf('"') >= 0 ? s.split('"')
+            : s.indexOf(',') >= 0 ? '"' + s + '"' : s);
+        }
       }
     }
   }

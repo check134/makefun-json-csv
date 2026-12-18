@@ -58,7 +58,9 @@ one-line shim importing `main.mjs`, so the entry code skips type-stripping.
   quote-doubling happens in a join instead of a replace pass copying the
   whole cell first. Sparse rows are joined per row from comma-run slices
   between filled cells, so the final join concatenates one string per
-  row; dense rows go through a reused cells-array join.
+  row; dense rows go through a reused cells-array join. Field escaping
+  checks for a quote before running the quoting regex, since a quote
+  alone already forces the field to be quoted.
 
 ## Example
 
